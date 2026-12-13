@@ -24,6 +24,18 @@ if not all([PROXY_USERNAME, PROXY_PASSWORD]):
     raise ValueError("Missing required proxy credentials in the environment variables.")
 
 
+def _log_fetch_failure(source, error, attempt=None):
+    # Request exception messages can contain credential-bearing URLs.
+    response = getattr(error, "response", None)
+    logger.warning(
+        "Listing fetch request failed: source=%s attempt=%s error=%s upstream_status=%s",
+        source,
+        attempt,
+        type(error).__name__,
+        response.status_code if response is not None else None,
+    )
+
+
 def fetch_listings(method="v6", per_page=None):
     """
     Fetch listings from StreetEasy using either API v6 or direct web scraping.
@@ -155,7 +167,6 @@ def fetch_listings_v6(per_page):
     }
 
     # Proxy setup — retry once with a different port on failure
-    last_error = None
     for attempt in range(2):
         random_port = get_random_valid_port()
         proxy_full_url = f"http://{PROXY_USERNAME}:{PROXY_PASSWORD}@state.smartproxy.com:{random_port}"
@@ -167,11 +178,9 @@ def fetch_listings_v6(per_page):
             response.raise_for_status()
             return response.json()["data"]["searchRentals"]
         except requests.exceptions.RequestException as e:
-            logger.warning("Attempt %d failed on port %s: %s", attempt + 1, random_port, e)
-            last_error = e
+            _log_fetch_failure("v6", e, attempt + 1)
 
-    logger.error("Failed to fetch from Streeteasy after 2 attempts: %s", last_error)
-    raise HTTPException(status_code=500, detail=f"Error: {last_error}")
+    raise HTTPException(status_code=500, detail="Primary listing source unavailable") from None
 
 
 def fetch_listings_web():
@@ -184,8 +193,8 @@ def fetch_listings_web():
         response.raise_for_status()
         html_content = response.text
     except requests.exceptions.RequestException as e:
-        logger.error("Failed to fetch from Streeteasy: %s", e)
-        raise HTTPException(status_code=500, detail=f"Error: {e}")
+        _log_fetch_failure("web", e)
+        raise HTTPException(status_code=500, detail="Fallback listing source unavailable") from None
 
     return parse_web_listings(html_content)
 
@@ -226,8 +235,12 @@ def parse_web_listings(html_content):
                     node = edge.get('node', {})
                     url_path = node.get('urlPath')
                     if url_path in new_listings_url_paths:
-                        photos = node.get("photos")
-                        lead_media = {"photo": {"key": photos[0]["key"]}} if photos else None
+                        photos = [
+                            {"key": photo["key"]}
+                            for photo in (node.get("photos") or [])
+                            if isinstance(photo, dict) and isinstance(photo.get("key"), str) and photo["key"]
+                        ]
+                        lead_media = {"photo": photos[0]} if photos else None
 
                         mapped_node = {
                             "id": node.get("id"),
@@ -250,7 +263,7 @@ def parse_web_listings(html_content):
                             "noFee": node.get("noFee"),
                             "netEffectivePrice": node.get("netEffectivePrice"),
                             "offMarketAt": node.get("offMarketAt"),
-                            "photos": None if not photos else [{"key": p["key"]} for p in photos],
+                            "photos": photos or None,
                             "price": node.get("price"),
                             "priceChangedAt": node.get("priceChangedAt"),
                             "priceDelta": node.get("priceDelta"),
