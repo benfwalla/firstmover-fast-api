@@ -110,10 +110,10 @@ def _insert_listings_util(per_page, run_id, stats):
             stats["fetched"] = len(edges)
             break
         except Exception as e:
-            logger.warning(f"{method['name']} method failed: {e}")
+            logger.warning("%s listing fetch failed (%s)", method["name"], type(e).__name__)
             if method["name"] == "web":  # If this was the last method to try
                 logger.error("All fetch methods failed")
-                raise HTTPException(status_code=500, detail="Error fetching listings from all methods")
+                raise HTTPException(status_code=500, detail="Error fetching listings from all methods") from None
 
     latest_ids = [edge["node"]["id"] for edge in edges]
 
@@ -150,6 +150,13 @@ def _insert_listings_util(per_page, run_id, stats):
                 node.get("areaName"),
                 node.get("zipCode"),
             )
+            geo_point = node.get("geoPoint") or {}
+            lead_photo = (node.get("leadMedia") or {}).get("photo") or {}
+            photo_keys = [
+                photo["key"]
+                for photo in (node.get("photos") or [])
+                if isinstance(photo, dict) and isinstance(photo.get("key"), str) and photo["key"]
+            ]
             listing = {
                 "id": node.get("id"),
                 "area_name": area_name,
@@ -158,8 +165,8 @@ def _insert_listings_util(per_page, run_id, stats):
                 "building_type": node.get("buildingType"),
                 "full_bathroom_count": node.get("fullBathroomCount"),
                 "furnished": node.get("furnished"),
-                "latitude": node.get("geoPoint", {}).get("latitude"),
-                "longitude": node.get("geoPoint", {}).get("longitude"),
+                "latitude": geo_point.get("latitude"),
+                "longitude": geo_point.get("longitude"),
                 "half_bathroom_count": node.get("halfBathroomCount"),
                 "has_tour_3d": node.get("hasTour3d"),
                 "has_videos": node.get("hasVideos"),
@@ -182,8 +189,8 @@ def _insert_listings_util(per_page, run_id, stats):
                 "unit": node.get("unit"),
                 "zip_code": node.get("zipCode"),
                 "url_path": node.get("urlPath"),
-                "lead_media_photo": (node.get("leadMedia") or {}).get("photo", {}).get("key"),
-                "photos": ",".join(photo.get("key", "") for photo in (node.get("photos") or [])),
+                "lead_media_photo": lead_photo.get("key"),
+                "photos": ",".join(photo_keys),
                 "upcoming_open_house_start": (node.get("upcomingOpenHouse") or {}).get("startTime"),
                 "upcoming_open_house_end": (node.get("upcomingOpenHouse") or {}).get("endTime"),
                 "upcoming_open_house_appointment_only": (node.get("upcomingOpenHouse") or {}).get("appointmentOnly"),
