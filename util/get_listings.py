@@ -24,6 +24,40 @@ if not all([PROXY_USERNAME, PROXY_PASSWORD]):
     raise ValueError("Missing required proxy credentials in the environment variables.")
 
 
+def _forbidden_response_metadata(response):
+    """Summarize a 403 without retaining URLs, bodies, or credentials."""
+    if response is None or response.status_code != 403:
+        return None
+    headers = response.headers
+    server = headers.get("Server", "").lower()
+    if "cloudflare" in server:
+        server_family = "cloudflare"
+    elif "akamai" in server:
+        server_family = "akamai"
+    elif "envoy" in server:
+        server_family = "envoy"
+    elif "nginx" in server:
+        server_family = "nginx"
+    else:
+        server_family = "other" if server else "absent"
+
+    edge_id = headers.get("CF-Ray", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{16}-[A-Z0-9]{3}", edge_id):
+        edge_id = None
+    content_type = headers.get("Content-Type", "").split(";", 1)[0].lower().strip()
+    if content_type not in {"application/json", "text/html", "text/plain"}:
+        content_type = "other" if content_type else "absent"
+
+    return {
+        "server_family": server_family,
+        "content_type": content_type,
+        "edge_request_id": edge_id,
+        "has_request_id": "X-Request-Id" in headers,
+        "has_proxy_status": "Proxy-Status" in headers,
+        "has_via": "Via" in headers,
+    }
+
+
 def _log_fetch_failure(source, error, attempt=None):
     # Request exception messages can contain credential-bearing URLs.
     response = getattr(error, "response", None)
@@ -34,6 +68,15 @@ def _log_fetch_failure(source, error, attempt=None):
         type(error).__name__,
         response.status_code if response is not None else None,
     )
+    if source == "v6":
+        metadata = _forbidden_response_metadata(response)
+        if metadata is not None:
+            logger.warning(
+                "Primary listing HTTP 403 metadata: attempt=%s %s",
+                attempt,
+                json.dumps(metadata, separators=(",", ":"), sort_keys=True),
+            )
+
 
 
 def fetch_listings(method="v6", per_page=None):
