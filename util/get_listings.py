@@ -188,14 +188,16 @@ def fetch_listings_v6(per_page):
         }
     }
     headers = {
+        "pragma": "no-cache",
+        "cache-control": "no-cache",
         "sec-ch-ua-platform": '"macOS"',
         "x-forwarded-proto": "https",
-        "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+        "sec-ch-ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
         "sec-ch-ua-mobile": "?0",
         "app-version": "1.0.0",
-        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
         "accept": "application/json",
-        "apollographql-client-version": "version  83ee85d5ed42e55b57081e8a6505003a62af073b",
+        "apollographql-client-version": "version 3206e1f65e7a78ef71d2150e93010160bf1ebc1c",
         "content-type": "application/json",
         "apollographql-client-name": "srp-frontend-service",
         "os": "web",
