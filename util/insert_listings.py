@@ -100,7 +100,7 @@ def _insert_listings_util(per_page, run_id, stats):
     stats["stage"] = "fetch_listings"
     methods = [
         {"name": "v6", "params": {"method": "v6", "per_page": per_page}},
-        {"name": "web", "params": {"method": "web"}}
+        {"name": "brightdata", "params": {"method": "brightdata", "per_page": per_page}}
     ]
     for method in methods:
         try:
@@ -111,7 +111,7 @@ def _insert_listings_util(per_page, run_id, stats):
             break
         except Exception as e:
             logger.warning("%s listing fetch failed (%s)", method["name"], type(e).__name__)
-            if method["name"] == "web":  # If this was the last method to try
+            if method["name"] == "brightdata":  # If this was the last method to try
                 logger.error("All fetch methods failed")
                 raise HTTPException(status_code=500, detail="Error fetching listings from all methods") from None
 

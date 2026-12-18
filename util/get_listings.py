@@ -6,7 +6,6 @@ import logging
 import json
 import os
 from dotenv import load_dotenv
-from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from util.random_port import get_random_valid_port
 
@@ -18,7 +17,11 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 PROXY_USERNAME = os.getenv("PROXY_USERNAME")
 PROXY_PASSWORD = os.getenv("PROXY_PASSWORD")
-SCRAPINGFISH_API_KEY = os.getenv("SCRAPINGFISH_API_KEY")
+BRIGHTDATA_API_KEY = os.getenv("BRIGHTDATA_API_KEY")
+BRIGHTDATA_ZONE = os.getenv("BRIGHTDATA_ZONE", "firstmover_1")
+
+SE_API_URL = "https://api-v6.streeteasy.com/"
+BRIGHTDATA_API_URL = "https://ub.api.brightdata.com/request"
 
 if not all([PROXY_USERNAME, PROXY_PASSWORD]):
     raise ValueError("Missing required proxy credentials in the environment variables.")
@@ -81,24 +84,22 @@ def _log_fetch_failure(source, error, attempt=None):
 
 def fetch_listings(method="v6", per_page=None):
     """
-    Fetch listings from StreetEasy using either API v6 or direct web scraping.
-    :param per_page: Number of listings to fetch (only applicable for v6 method)
-    :param method: "v6" for API v6 or "web" for web scraping
+    Fetch listings from StreetEasy directly or through the Bright Data fallback.
+    :param per_page: Number of listings to fetch
+    :param method: "v6" for the primary proxy path or "brightdata" for fallback
     """
     if method == "v6":
         response_data = fetch_listings_v6(per_page)
-    elif method == "web":
-        response_data = fetch_listings_web()
+    elif method == "brightdata":
+        response_data = fetch_listings_brightdata(per_page)
     else:
-        raise ValueError("Invalid method. Choose 'v6' or 'web'.")
+        raise ValueError("Invalid method. Choose 'v6' or 'brightdata'.")
 
     return response_data
 
 
-def fetch_listings_v6(per_page):
-    """ Fetch listings using StreetEasy API v6. """
-    url = "https://api-v6.streeteasy.com/"
-    payload = {
+def _listing_payload(per_page):
+    return {
         "query": """
                 query GetAllRentalListingDetails($input: SearchRentalsInput!) {
                     searchRentals(input: $input) {
@@ -187,7 +188,10 @@ def fetch_listings_v6(per_page):
             }
         }
     }
-    headers = {
+
+
+def _streeteasy_headers():
+    return {
         "pragma": "no-cache",
         "cache-control": "no-cache",
         "sec-ch-ua-platform": '"macOS"',
@@ -211,6 +215,20 @@ def fetch_listings_v6(per_page):
         "priority": "u=1, i",
     }
 
+
+
+def _search_rentals(response):
+    response_data = response.json()
+    if response_data.get("errors"):
+        raise ValueError("StreetEasy returned GraphQL errors")
+    return response_data["data"]["searchRentals"]
+
+
+def fetch_listings_v6(per_page):
+    """Fetch listings using StreetEasy API v6 through Smartproxy."""
+    payload = _listing_payload(per_page)
+    headers = _streeteasy_headers()
+
     # Proxy setup — retry once with a different port on failure
     for attempt in range(2):
         random_port = get_random_valid_port()
@@ -219,121 +237,45 @@ def fetch_listings_v6(per_page):
         logger.debug("Fetching %s listings (attempt %d)", per_page, attempt + 1)
 
         try:
-            response = requests.post(url, headers=headers, json=payload, proxies=proxies)
+            response = requests.post(SE_API_URL, headers=headers, json=payload, proxies=proxies)
             response.raise_for_status()
-            return response.json()["data"]["searchRentals"]
-        except requests.exceptions.RequestException as e:
+            return _search_rentals(response)
+        except (requests.exceptions.RequestException, ValueError, KeyError) as e:
             _log_fetch_failure("v6", e, attempt + 1)
 
     raise HTTPException(status_code=500, detail="Primary listing source unavailable") from None
 
 
-def fetch_listings_web():
-    """ Fetch listings directly from StreetEasy website. """
-    url = 'https://scraping.narf.ai/api/v1/'
-    params = {'api_key': SCRAPINGFISH_API_KEY, 'url': 'https://streeteasy.com/for-rent/nyc?sort_by=listed_desc'}
+def fetch_listings_brightdata(per_page):
+    """Fetch the same StreetEasy GraphQL response through Web Unlocker."""
+    if not BRIGHTDATA_API_KEY:
+        raise HTTPException(status_code=500, detail="Bright Data API key is not configured")
+
+    unlocker_request = {
+        "zone": BRIGHTDATA_ZONE,
+        "url": SE_API_URL,
+        "format": "raw",
+        "method": "POST",
+        "body": json.dumps(_listing_payload(per_page), separators=(",", ":")),
+        "headers": _streeteasy_headers(),
+    }
+    headers = {
+        "Authorization": f"Bearer {BRIGHTDATA_API_KEY}",
+        "Content-Type": "application/json",
+    }
 
     try:
-        response = requests.get(url, params=params)
+        response = requests.post(
+            BRIGHTDATA_API_URL,
+            headers=headers,
+            json=unlocker_request,
+            timeout=90,
+        )
         response.raise_for_status()
-        html_content = response.text
-    except requests.exceptions.RequestException as e:
-        _log_fetch_failure("web", e)
+        return _search_rentals(response)
+    except (requests.exceptions.RequestException, ValueError, KeyError) as e:
+        _log_fetch_failure("brightdata", e)
         raise HTTPException(status_code=500, detail="Fallback listing source unavailable") from None
-
-    return parse_web_listings(html_content)
-
-
-def parse_web_listings(html_content):
-    """ Parse listings from StreetEasy web page with full response details. """
-    soup = BeautifulSoup(html_content, 'html.parser')
-    new_listings_url_paths = []
-    ul = soup.find('ul', class_='sc-541ed69f-0')
-    if not ul:
-        return []
-
-    for li in ul.find_all('li', class_='sc-541ed69f-1'):
-        if li.find('p', class_='ImageContainerFooter-module__sponsoredTag___pzzz-') or \
-                li.find('span', {'data-testid': 'tag-text'}, string='Featured'):
-            continue
-
-        address_tag = li.find('a', class_='ListingDescription-module__addressTextAction___xAFZJ')
-        if address_tag:
-            new_listings_url_paths.append(address_tag['href'].replace("https://streeteasy.com", ""))
-
-    script_tags = soup.find_all('script')
-    for script in script_tags:
-        if script.string and 'listingData' in script.string:
-            try:
-                cleaned = re.sub(r'^self\.__next_f\.push\(', '', script.string)
-                cleaned = re.sub(r'\)[;\s]*$', '', cleaned)
-                cleaned = re.sub(r'\$[A-Za-z0-9_]+', 'null', cleaned)
-                cleaned = re.sub(r',\s*([}\]])', r'\1', cleaned)
-
-                data = json.loads(cleaned)[1]
-                data = data.split(":", 1)[1]
-                data = json.loads(data)[3]
-
-                listing_data = data.get("children")[3].get("listingData")
-                filtered_edges = []
-                for edge in listing_data.get('edges', []):
-                    node = edge.get('node', {})
-                    url_path = node.get('urlPath')
-                    if url_path in new_listings_url_paths:
-                        photos = [
-                            {"key": photo["key"]}
-                            for photo in (node.get("photos") or [])
-                            if isinstance(photo, dict) and isinstance(photo.get("key"), str) and photo["key"]
-                        ]
-                        lead_media = {"photo": photos[0]} if photos else None
-
-                        mapped_node = {
-                            "id": node.get("id"),
-                            "areaName": node.get("areaName"),
-                            "availableAt": node.get("availableAt"),
-                            "bedroomCount": node.get("bedroomCount"),
-                            "buildingType": node.get("buildingType"),
-                            "fullBathroomCount": node.get("fullBathroomCount"),
-                            "furnished": node.get("furnished"),
-                            "geoPoint": node.get("geoPoint"),
-                            "halfBathroomCount": node.get("halfBathroomCount"),
-                            "hasTour3d": node.get("hasTour3d"),
-                            "hasVideos": node.get("hasVideos"),
-                            "isNewDevelopment": node.get("isNewDevelopment"),
-                            "leadMedia": lead_media,
-                            "leaseTerm": node.get("leaseTerm"),
-                            "livingAreaSize": node.get("livingAreaSize"),
-                            "mediaAssetCount": len(photos),
-                            "monthsFree": node.get("monthsFree"),
-                            "noFee": node.get("noFee"),
-                            "netEffectivePrice": node.get("netEffectivePrice"),
-                            "offMarketAt": node.get("offMarketAt"),
-                            "photos": photos or None,
-                            "price": node.get("price"),
-                            "priceChangedAt": node.get("priceChangedAt"),
-                            "priceDelta": node.get("priceDelta"),
-                            "sourceGroupLabel": node.get("sourceGroupLabel"),
-                            "sourceType": node.get("sourceType"),
-                            "state": node.get("state"),
-                            "status": node.get("status"),
-                            "street": node.get("street"),
-                            "upcomingOpenHouse": node.get("upcomingOpenHouse"),
-                            "unit": node.get("unit"),
-                            "zipCode": node.get("zipCode"),
-                            "urlPath": node.get("urlPath")
-                        }
-                        filtered_edges.append({"node": mapped_node})
-
-                return {
-                    'search': listing_data.get('search'),
-                    'totalCount': listing_data.get('totalCount'),
-                    'edges': filtered_edges,
-                    'pageInfo': listing_data.get('pageInfo')
-                }
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Error: {e}")
-    return {}
 
 if __name__ == "__main__":
     print(fetch_listings(method="v6", per_page=10))
-   # print(fetch_listings(method="web"))
